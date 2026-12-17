@@ -6,30 +6,33 @@
 import os
 import sys
 import math
-import operator
+import argparse
 from collections import Counter
-from collections import OrderedDict
 from nltk.stem.porter import PorterStemmer
 from nltk.corpus import stopwords
 from nltk.tokenize import RegexpTokenizer
 
-# Stopwords list
-lis = stopwords.words('english')
-stopwordSorted = sorted(lis)
-
 # Empty Containers
-wordListAll = []  # All tokens
+wordListAll = []  # All tokens, one list per document
 words = {}  # Dict of all tokens as key and value is the document frequency
-querytf = {}  # The weights for query
-# Dict with final answer of docs their similarity scores and if pure or not (true, false)
-docSimilarity = {}
 filenames = []  # Filenames array
 tf_idf = {}  # Final dict of tf_idf scores for given [document, token]  = score
 idfList = {}  # Idf scores for tokens
+postings = {}  # For every token, the documents it appears in {token: {docNumber: weight}}
+
+tokenizer = RegexpTokenizer(r'[a-zA-Z]+')
+stemmer = PorterStemmer()
+
+
+def loadStopwords():  # Stopwords list, with a clear message if it was never downloaded
+    try:
+        return set(stopwords.words('english'))
+    except LookupError:
+        sys.exit("The NLTK stopwords list is missing. Run this once and try again:\n"
+                 "    python3 -m nltk.downloader stopwords")
 
 
 def tokenize(doc):  # Tokenize the document
-    tokenizer = RegexpTokenizer(r'[a-zA-Z]+')
     tokens = tokenizer.tokenize(doc)
     return tokens
 
@@ -38,7 +41,6 @@ def preprocessing(doc, stopwords):  # A function that does preprocessing on a do
     doc = doc.lower()
     tokens = tokenize(doc)
     tokensNoStopWords = removeStopwords(tokens, stopwords)
-    stemmer = PorterStemmer()
     tokenStem = [stemmer.stem(word) for word in tokensNoStopWords]
     return tokenStem
 
@@ -52,163 +54,125 @@ def removeStopwords(tokens, stopwords):
     return sanitized
 
 
-def unique(list1):  # gives us a unique list using the set hack
-    list_set = set(list1)
-    unique_list = (list(list_set))
-    return unique_list
+def unique(list1):  # gives us a unique list, keeping the order the tokens first appear in
+    return list(dict.fromkeys(list1))
 
 
 def document_frequency(word):  # gives the document frequency of a token
-    c = 0
-    try:
-        c = words[word]
-    except:
-        c = 0
-    return c
+    return words.get(word, 0)
 
 
-def getidf(token):  # Used to answer our questions for grading, gives idf values from dictionary
-    return idfList[token]
+def getidf(token):  # gives idf values from dictionary, 0 if the token is in no document
+    return idfList.get(token, 0)
 
 
-# Used to answer our questions gives final normalized weights for a token given a filename
+# gives final normalized weights for a token given a filename
 def getweight(filename, token):
     # get the doc number based on the file name
     doc = filenames.index(filename)
-    try:
-        return tf_idf[doc, token]
-    except:
-        return 0
+    return tf_idf.get((doc, token), 0)
 
 
-def query(queryString):  # Get the most similar document and its similarity based on query
+def buildIndex(corpusroot, stopwordList):  # Read every document and calculate its tf-idf weights
+    # Open the directory and read each .txt file one by one, in name order
+    for filename in sorted(os.listdir(corpusroot)):
+        path = os.path.join(corpusroot, filename)
+        if not filename.endswith('.txt') or not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding='UTF-8') as file:
+            doc = file.read()
+        filenames.append(filename)
+        # Process data for one file
+        wordListAll.append(preprocessing(doc, stopwordList))
+
+    # words is a dict of all words in all documents and their values are the no of docs they appear in {health: 2}
+    for docTokens in wordListAll:
+        for token in set(docTokens):
+            words[token] = words.get(token, 0) + 1
+
+    # Calculate the tf-idf for all word tokens
+    for i in range(len(wordListAll)):
+        totaltfidf = 0
+        counter = Counter(wordListAll[i])
+        for token, tf in counter.items():
+            tf = 1 + math.log(tf, 10)
+            idf = math.log(len(wordListAll) / document_frequency(token), 10)
+            idfList[token] = idf
+            tf_idf[i, token] = tf * idf
+            totaltfidf += (tf_idf[i, token] * tf_idf[i, token])  # magnitude
+        # Normalize
+        for token in counter:
+            if totaltfidf > 0:
+                tf_idf[i, token] = tf_idf[i, token] / math.sqrt(totaltfidf)
+            postings.setdefault(token, {})[i] = tf_idf[i, token]
+
+
+def rank(queryString, stopwordList):  # Every matching document and its similarity, best first
     # Get query tokens
-    queryTokens = preprocessing(queryString, stopwordSorted)
-    # The list of top 10 documents based on their tf-idf weights of format {token1 : [...], token2: [...]}
-    top10List = {}
-    # A list of documents and their weights for a token of format [{token1docNumber1: tf-idfweight1, ...}, {token1docNumber2: tf-idfweight2, ...}]
-    allElementList = []
-    for queryToken in queryTokens:
-        top10counter = 0
-        for k, v in tf_idf.items():
-            if(k[1] == queryToken and top10counter < 10):
-                top10counter += 1
-                try:
-                    top10List[queryToken][k[0]] = v
-                except:
-                    top10List[queryToken] = {k[0]: v}
-    if(not top10List):
-        return('None', 0)
-    for k, elementList in top10List.items():
-        allElementList.append(elementList)
+    queryTokens = preprocessing(queryString, stopwordList)
+    if not queryTokens:
+        return []
 
-    # Again use set to get unique list of documents
-    # This is basically a unique list of all documents from all top 10 list of all tokens
-    common_documents = set(allElementList[0].keys())
-
+    # For every unique token from query calculate its tf weight and normalize
+    querytf = {}
     totalquerytf = 0  # Used for query tf normalizing (Magnitude)
-
-    # For every unique token from query tokens calculate its tf-idf weights and normalize
+    counter = Counter(queryTokens)
     for queryToken in unique(queryTokens):
-        counter = Counter(queryTokens)
-        tf = counter[queryToken]
-        tf = (1 + math.log(tf, 10)) if tf > 0 else 0
-        querytf[queryToken] = tf
-        totalquerytf += (querytf[queryToken] *
-                         querytf[queryToken])  # magnitude
-
-    # Normalize
+        querytf[queryToken] = 1 + math.log(counter[queryToken], 10)
+        totalquerytf += querytf[queryToken] * querytf[queryToken]
     for k, v in querytf.items():
         querytf[k] = v / math.sqrt(totalquerytf)
 
-    # Start calculating summation of weights for tokens in query for all documents
-    for doc in common_documents:
-        total = 0  # summation of weights
-        # is pure or not, True if document contains all tokens on query
-        presentInAllDocuments = True
-        for queryToken in unique(queryTokens):
-            querytfweight = querytf[queryToken]  # query weight
-            try:
-                # document weight if exists
-                documentfweight = top10List[queryToken][doc]
-            except:
-                presentInAllDocuments = False   # if not exists then turn pure value to False
-                documentfweight = top10List[queryToken][min(
-                    top10List[queryToken], key=top10List[queryToken].get)]  # document weight now is the upper ceiling of min weight value for that token
-            total += querytfweight * documentfweight
-        # save in dict with the sum as well as pure or not
-        docSimilarity[filenames[doc]] = [total, presentInAllDocuments]
-    if (not docSimilarity):  # if we end up with a empty dict then that means query not found in docs
-        return('None', 0)
-    k = 0  # key with max weight
-    maxv = 0  # Value of that max weight
-    ispure = False  # Was it acquired purely
-    for k, v in docSimilarity.items():
-        if(v[0] > maxv):
-            maxk = k
-            maxv = v[0]
-            ispure = v[1]
-    if(ispure is False):
-        return('fetch more', 0)  # If max value was acquired falsly
-    if(k is not 0):
-        # If max value is infact true and was all tokens are present in this doc
-        return(maxk, docSimilarity[maxk][0])
+    # Summation of query weight * document weight, for every document
+    # that has at least one of the query tokens
+    docSimilarity = {}
+    for queryToken, querytfweight in querytf.items():
+        for doc, documentweight in postings.get(queryToken, {}).items():
+            docSimilarity[doc] = docSimilarity.get(doc, 0) + querytfweight * documentweight
+
+    # Highest score first, ties go to the earlier filename
+    ranked = sorted(docSimilarity.items(), key=lambda kv: (-kv[1], filenames[kv[0]]))
+    return [(filenames[doc], score) for doc, score in ranked if score > 0]
+
+
+def query(queryString, stopwordList):  # Get the most similar document and its similarity based on query
+    ranked = rank(queryString, stopwordList)
+    if not ranked:  # query not found in docs
+        return ('None', 0)
+    return ranked[0]
 
 
 #################
 #     MAIN      #
 #################
 
-fn = sys.argv[1] # Query
-fn1 = sys.argv[2] # Path to directory containing your list of documents 
+def main():
+    parser = argparse.ArgumentParser(
+        description="Find the document that best matches a query, using tf-idf weights and cosine similarity.")
+    parser.add_argument("query", help="the search query, in quotes")
+    parser.add_argument("directory", help="path to the directory containing your .txt documents")
+    parser.add_argument("--top", type=int, default=1, metavar="N",
+                        help="print the N best matches instead of only the best one")
+    args = parser.parse_args()
 
-corpusroot = fn1
-searchEngineQuery = fn
+    if not os.path.isdir(args.directory):
+        sys.exit("%s is not a directory" % args.directory)
 
-# Open the directory and read each file one by one
-for filename in os.listdir(corpusroot):
-    file = open(os.path.join(corpusroot, filename), "r", encoding='UTF-8')
-    filenames.append(filename)
-    doc = file.read()
-    file.close()
-    # Process data for one file
-    processedData = preprocessing(doc, stopwordSorted)
-    wordListAll.append(processedData)
+    stopwordList = loadStopwords()
+    buildIndex(args.directory, stopwordList)
+    if not filenames:
+        sys.exit("No .txt files found in %s" % args.directory)
 
-# words is a dict of all words in all documents and their values are the index of documents in which they appear
-for i in range(len(wordListAll)):
-    docTokens = wordListAll[i]
-    for token in docTokens:
-        try:
-            words[token].add(i)
-        except:
-            words[token] = {i}
+    ################# Printing Output #################
+    if args.top <= 1:
+        print("(%s, %.12f)" % query(args.query, stopwordList))
+    else:
+        ranked = rank(args.query, stopwordList)
+        if not ranked:
+            print("(%s, %.12f)" % ('None', 0))
+        for result in ranked[:args.top]:
+            print("(%s, %.12f)" % result)
 
-# Change values of the word dict to be no of docs instead of list of docs {health: [doc1, doc2]} => {health: 2}
-for i in words:
-    words[i] = len(words[i])
 
-# Calculate the tf-idf for all word tokens
-for i in range(len(wordListAll)):
-    totaltfidf = 0
-    documenttokens = wordListAll[i]
-    counter = Counter(documenttokens)
-    for token in unique(documenttokens):
-        tf = counter[token]
-        tf = (1 + math.log(tf, 10)) if tf > 0 else 0
-        df = document_frequency(token)
-        idf = math.log(len(wordListAll)/df, 10)
-        idfList[token] = idf
-        tf_idf[i, token] = tf*idf
-        totaltfidf += (tf_idf[i, token] * tf_idf[i, token])  # magnitude
-    # Normalize
-    for token in unique(documenttokens):
-        tf_idf[i, token] = tf_idf[i, token] / math.sqrt(totaltfidf)
-
-# Sort by highest weights first
-tf_idf = OrderedDict(sorted(
-    tf_idf.items(), key=operator.itemgetter(1), reverse=True))
-
-################# Printing Output #################
-
-print("(%s, %.12f)" % query(searchEngineQuery))
+if __name__ == "__main__":
+    main()
